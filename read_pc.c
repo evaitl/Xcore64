@@ -124,6 +124,23 @@ static inline uint64_t roundup8(uint64_t p){
     return p;
 }
 
+static int u64_add_ok(uint64_t a, uint64_t b, uint64_t *out){
+    if(a > UINT64_MAX - b) return 0;
+    *out=a+b;
+    return 1;
+}
+static int range_in_file(size_t file_len, uint64_t off, uint64_t size){
+    if(size > file_len || off > file_len) return 0;
+    uint64_t end;
+    if(!u64_add_ok(off, size, &end) || end > file_len) return 0;
+    return 1;
+}
+static int ptr_in_file(const void *base, size_t file_len, const void *ptr, size_t need){
+    if(!ptr || need > file_len) return 0;
+    const char *b=base, *p=ptr;
+    if(p < b) return 0;
+    return range_in_file(file_len, (size_t)(p-b), need);
+}
 
 /** 
 
@@ -147,26 +164,38 @@ static inline uint64_t roundup8(uint64_t p){
     [Elf 64 object file format] (https://www.uclibc.org/docs/elf-64-gen.pdf)
 
 */
-static const void *get_note(const void *vp, int nt_type){
+static const void *get_note(const void *vp, size_t file_len, int nt_type,
+                          size_t min_descsz){
     const Elf64_Ehdr *eh=vp;
+    if(!range_in_file(file_len, 0, sizeof(*eh))) return 0;
+    uint64_t phdrs_size;
+    if(!u64_add_ok((uint64_t)eh->e_phnum * eh->e_phentsize, 0, &phdrs_size)) return 0;
+    if(!range_in_file(file_len, eh->e_phoff, phdrs_size)) return 0;
+    if(eh->e_phentsize < sizeof(Elf64_Phdr)) return 0;
     for(int i=0; i<eh->e_phnum; ++i){
-        const Elf64_Phdr *ph=(vp+eh->e_phoff+i*eh->e_phentsize);
-        if(ph->p_type!=PT_NOTE){
-            continue;
-        }
-        const void *note_table=(vp + ph->p_offset);
-        const void *note_table_end=(note_table+ph->p_filesz);
+        uint64_t ph_off;
+        if(!u64_add_ok(eh->e_phoff, (uint64_t)i*eh->e_phentsize, &ph_off)) continue;
+        if(!range_in_file(file_len, ph_off, sizeof(Elf64_Phdr))) continue;
+        const Elf64_Phdr *ph=(const Elf64_Phdr *)((const char *)vp+ph_off);
+        if(ph->p_type!=PT_NOTE) continue;
+        if(!range_in_file(file_len, ph->p_offset, ph->p_filesz)) continue;
+        const void *note_table=(const char *)vp+ph->p_offset;
+        const void *note_table_end=(const char *)note_table+ph->p_filesz;
         const Elf64_Nhdr *current_note=note_table;
-        while(current_note<(const Elf64_Nhdr *)note_table_end){
+        while((const void *)current_note < note_table_end){
+            if(!ptr_in_file(vp, file_len, current_note, sizeof(*current_note))) break;
             const void *note_end=current_note;
-            note_end += 3*sizeof(Elf64_Word);
-            note_end += roundup8(current_note->n_namesz);
-            if(current_note->n_type == nt_type){
+            note_end=(const char *)note_end+3*sizeof(Elf64_Word);
+            note_end=(const char *)note_end+roundup8(current_note->n_namesz);
+            if(note_end > note_table_end) break;
+            if(current_note->n_type==nt_type){
+                if(current_note->n_descsz < min_descsz) return 0;
+                if(!ptr_in_file(vp, file_len, note_end, min_descsz)) return 0;
                 return note_end;
-                
             }
-            note_end += roundup8(current_note->n_descsz);
-            current_note=note_end;          
+            note_end=(const char *)note_end+roundup8(current_note->n_descsz);
+            if(note_end > note_table_end) break;
+            current_note=(const Elf64_Nhdr *)note_end;
         }
     }
     return 0;
@@ -314,18 +343,22 @@ static void print_regs(const elf_prstatus_t *prs){
   \param vp A pointer to the elf file. 
   \return Phdr for loadable segment that contains addr
 */
-static const Elf64_Phdr *get_loaded_segment(const void *vp,uint64_t addr){
+static const Elf64_Phdr *get_loaded_segment(const void *vp, size_t file_len,
+                                            uint64_t addr){
     const Elf64_Ehdr *eh=vp;
+    if(!range_in_file(file_len, 0, sizeof(*eh))) return 0;
+    uint64_t phdrs_size;
+    if(!u64_add_ok((uint64_t)eh->e_phnum * eh->e_phentsize, 0, &phdrs_size)) return 0;
+    if(!range_in_file(file_len, eh->e_phoff, phdrs_size)) return 0;
     for(int i=0; i<eh->e_phnum; ++i){
-        const Elf64_Phdr *ph=(vp+eh->e_phoff+i*eh->e_phentsize);
-        if(ph->p_type!=PT_LOAD){
-            continue;
-        }
-        uint64_t lower_bound=ph->p_vaddr;
-        uint64_t upper_bound=ph->p_vaddr + ph->p_filesz;
-        if(addr >= lower_bound && addr<=upper_bound){
-            return ph;
-        }
+        uint64_t ph_off;
+        if(!u64_add_ok(eh->e_phoff, (uint64_t)i*eh->e_phentsize, &ph_off)) continue;
+        if(!range_in_file(file_len, ph_off, sizeof(Elf64_Phdr))) continue;
+        const Elf64_Phdr *ph=(const Elf64_Phdr *)((const char *)vp+ph_off);
+        if(ph->p_type!=PT_LOAD) continue;
+        uint64_t upper_bound;
+        if(!u64_add_ok(ph->p_vaddr, ph->p_filesz, &upper_bound)) continue;
+        if(addr >= ph->p_vaddr && addr <= upper_bound) return ph;
     }
     return 0;
 }
@@ -334,31 +367,35 @@ static const Elf64_Phdr *get_loaded_segment(const void *vp,uint64_t addr){
    Find a loaded segment containing rbp. Walk the segment printing rip
    and updating rbp with 0[rbp]. 
 */
-static void print_backtrace(const void *mp){
+static void print_backtrace(const void *mp, size_t file_len){
     assert(mp);
-    const elf_prstatus_t *prs = get_note(mp,NT_PRSTATUS);
+    const elf_prstatus_t *prs=get_note(mp, file_len, NT_PRSTATUS,
+                                       sizeof(elf_prstatus_t));
     assert(prs);
-    const Elf64_Phdr *ph=get_loaded_segment(mp, prs->regs.rbp);
+    const Elf64_Phdr *ph=get_loaded_segment(mp, file_len, prs->regs.rbp);
     printf("Backtrace: \n");
     if(!ph){
-        printf("Can't backtrace from addr "REGFMT"\n",
-               prs->regs.rbp);
+        printf("Can't backtrace from addr "REGFMT"\n", prs->regs.rbp);
+        printf("\n\n");
+        return;
     }
     uintptr_t lower_bound = (uintptr_t)(ph->p_offset);
     uintptr_t upper_bound = (uintptr_t)(ph->p_offset+ph->p_filesz);
-    uintptr_t vrbp = prs->regs.rbp; // virtual rbp (addr in mem) 
-    uintptr_t frbp = vrbp - ph->p_vaddr + ph->p_offset; // file rbp (offset in file)
+    uintptr_t vrbp = prs->regs.rbp;
+    uintptr_t frbp = vrbp - ph->p_vaddr + ph->p_offset;
     uintptr_t rip=prs->regs.rip;
     assert(frbp >= lower_bound && frbp <= upper_bound);
-    while(frbp > lower_bound && frbp+8 <upper_bound){
+    while(frbp > lower_bound && frbp+8 < upper_bound){
         printf("rip = "REGFMT"\n",(long long unsigned)rip);
-        rip = *(uintptr_t*)(frbp+mp+8);
-        vrbp = *(uintptr_t*)(frbp+mp);
-        frbp = vrbp - ph->p_vaddr + ph->p_offset;
+        if(!ptr_in_file(mp, file_len, (const char *)mp+frbp+8, sizeof(uintptr_t)) ||
+           !ptr_in_file(mp, file_len, (const char *)mp+frbp, sizeof(uintptr_t)))
+            break;
+        rip=*(uintptr_t *)((const char *)mp+frbp+8);
+        vrbp=*(uintptr_t *)((const char *)mp+frbp);
+        frbp=vrbp - ph->p_vaddr + ph->p_offset;
     }
     printf("\n\n");
-}
-/**
+}/**
    \param[in] mp the beginning of an elf file. 
 
    Fetch the siginfo note from an elf core file and print it. 
@@ -369,10 +406,10 @@ static void print_backtrace(const void *mp){
 
   Use at your own risk. 
 */
-static void print_signal_info(const void *mp){
+static void print_signal_info(const void *mp, size_t file_len){
     assert(mp);
     printf("Signal Information: \n");
-    const siginfo_t *si=get_note(mp,NT_SIGINFO);
+    const siginfo_t *si=get_note(mp, file_len, NT_SIGINFO, sizeof(siginfo_t));
     assert(si);
     printf("signo: %d errno %d code %d\n",
            si->si_signo, si->si_errno, si->si_code);
@@ -426,8 +463,9 @@ static void print_signal_info(const void *mp){
    
    Fetch the prpsinfo note from the elf file and print it. 
  */
-static void print_prog_info(const void *mp){
-    const elf_prpsinfo_t *pi=get_note(mp,NT_PRPSINFO);
+static void print_prog_info(const void *mp, size_t file_len){
+    const elf_prpsinfo_t *pi=get_note(mp, file_len, NT_PRPSINFO,
+                                       sizeof(elf_prpsinfo_t));
     if(!pi){
         die("no propsinfo");
     }
@@ -585,16 +623,23 @@ static void print_file(const void *vp){
 
    Make sure we are looking at an x86_64 lsb elf core, or die.
  */
-static void check_file(const void *mp){
-    // magic for 64 bit little endian elf. 
-    static char magic_ident[]="\x7f""ELF\x02\x01\x01";
-    if(memcmp(magic_ident, mp, 7)){
+static void check_file(const void *mp, size_t len){
+    static char magic_ident[]="""ELF";
+    if(len < sizeof(Elf64_Ehdr)) die("File too small for ELF header.");
+    if(memcmp(magic_ident, mp, sizeof(magic_ident)-1))
         die("Not a x86_64 elf file.");
-    }
     const Elf64_Ehdr *eh=mp;
-    if(eh->e_type != ET_CORE){
-        die("Not a core file");
-    }
+    if(eh->e_ident[EI_CLASS]!=ELFCLASS64) die("Not a 64-bit ELF file.");
+    if(eh->e_ident[EI_DATA]!=ELFDATA2LSB) die("Not a little-endian ELF file.");
+    if(eh->e_machine!=EM_X86_64) die("Not an x86_64 ELF file.");
+    if(eh->e_type != ET_CORE) die("Not a core file");
+    uint64_t phdrs_size;
+    if(!u64_add_ok((uint64_t)eh->e_phnum * eh->e_phentsize, 0, &phdrs_size))
+        die("Invalid program header table.");
+    if(!range_in_file(len, eh->e_phoff, phdrs_size))
+        die("Program headers extend past end of file.");
+    if(eh->e_phentsize < sizeof(Elf64_Phdr))
+        die("Invalid program header entry size.");
 }
 /*
   Get and print the pc of a core dump. Assumes an x86_64 linux core file. 
@@ -606,9 +651,12 @@ int main(int argc, char **argv){
     Fstat(fd,&stat_buf);
     size_t len=get_len(fd);
     void *mp=Mmap(0,len,PROT_READ,MAP_PRIVATE,fd,0);
-    check_file(mp);
-    const elf_prstatus_t * prs = get_note(mp,NT_PRSTATUS);
+    check_file(mp, len);
+    const elf_prstatus_t *prs=get_note(mp, len, NT_PRSTATUS,
+                                       sizeof(elf_prstatus_t));
     if(!prs){
+        Munmap(mp, len);
+        close(fd);
         die("No prstatus note found. ");
     }
     if(options.general_registers){
@@ -620,13 +668,13 @@ int main(int argc, char **argv){
         print_prstatus(prs);
     }
     if(options.signal_info){
-        print_signal_info(mp);
+        print_signal_info(mp, len);
     }
     if(options.prog_info){
-        print_prog_info(mp);
+        print_prog_info(mp, len);
     }
     if(options.backtrace){
-        print_backtrace(mp);
+        print_backtrace(mp, len);
     }
     if(options.file_headers){
         print_file(mp);
