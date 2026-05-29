@@ -1,7 +1,7 @@
 CC:=gcc
 CFLAGS:=-Wall -O3 -Werror
 LDFLAGS:=
-LIBS:=-lelf
+LIBS:=
 
 .PHONY: all clean
 %.o: %.c

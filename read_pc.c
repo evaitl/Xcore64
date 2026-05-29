@@ -124,6 +124,24 @@ static inline uint64_t roundup8(uint64_t p){
     return p;
 }
 
+static int u64_add_ok(uint64_t a, uint64_t b, uint64_t *out){
+    if(a > UINT64_MAX - b) return 0;
+    *out=a+b;
+    return 1;
+}
+static int range_in_file(size_t file_len, uint64_t off, uint64_t size){
+    if(size > file_len || off > file_len) return 0;
+    uint64_t end;
+    if(!u64_add_ok(off, size, &end) || end > file_len) return 0;
+    return 1;
+}
+static int ptr_in_file(const void *base, size_t file_len, const void *ptr, size_t need){
+    if(!ptr || need > file_len) return 0;
+    const char *b=base, *p=ptr;
+    if(p < b) return 0;
+    return range_in_file(file_len, (size_t)(p-b), need);
+}
+
 
 /** 
 
