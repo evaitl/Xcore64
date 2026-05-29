@@ -124,24 +124,6 @@ static inline uint64_t roundup8(uint64_t p){
     return p;
 }
 
-static int u64_add_ok(uint64_t a, uint64_t b, uint64_t *out){
-    if(a > UINT64_MAX - b) return 0;
-    *out=a+b;
-    return 1;
-}
-static int range_in_file(size_t file_len, uint64_t off, uint64_t size){
-    if(size > file_len || off > file_len) return 0;
-    uint64_t end;
-    if(!u64_add_ok(off, size, &end) || end > file_len) return 0;
-    return 1;
-}
-static int ptr_in_file(const void *base, size_t file_len, const void *ptr, size_t need){
-    if(!ptr || need > file_len) return 0;
-    const char *b=base, *p=ptr;
-    if(p < b) return 0;
-    return range_in_file(file_len, (size_t)(p-b), need);
-}
-
 
 /** 
 
@@ -165,26 +147,38 @@ static int ptr_in_file(const void *base, size_t file_len, const void *ptr, size_
     [Elf 64 object file format] (https://www.uclibc.org/docs/elf-64-gen.pdf)
 
 */
-static const void *get_note(const void *vp, int nt_type){
+static const void *get_note(const void *vp, size_t file_len, int nt_type,
+                          size_t min_descsz){
     const Elf64_Ehdr *eh=vp;
+    if(!range_in_file(file_len, 0, sizeof(*eh))) return 0;
+    uint64_t phdrs_size;
+    if(!u64_add_ok((uint64_t)eh->e_phnum * eh->e_phentsize, 0, &phdrs_size)) return 0;
+    if(!range_in_file(file_len, eh->e_phoff, phdrs_size)) return 0;
+    if(eh->e_phentsize < sizeof(Elf64_Phdr)) return 0;
     for(int i=0; i<eh->e_phnum; ++i){
-        const Elf64_Phdr *ph=(vp+eh->e_phoff+i*eh->e_phentsize);
-        if(ph->p_type!=PT_NOTE){
-            continue;
-        }
-        const void *note_table=(vp + ph->p_offset);
-        const void *note_table_end=(note_table+ph->p_filesz);
+        uint64_t ph_off;
+        if(!u64_add_ok(eh->e_phoff, (uint64_t)i*eh->e_phentsize, &ph_off)) continue;
+        if(!range_in_file(file_len, ph_off, sizeof(Elf64_Phdr))) continue;
+        const Elf64_Phdr *ph=(const Elf64_Phdr *)((const char *)vp+ph_off);
+        if(ph->p_type!=PT_NOTE) continue;
+        if(!range_in_file(file_len, ph->p_offset, ph->p_filesz)) continue;
+        const void *note_table=(const char *)vp+ph->p_offset;
+        const void *note_table_end=(const char *)note_table+ph->p_filesz;
         const Elf64_Nhdr *current_note=note_table;
-        while(current_note<(const Elf64_Nhdr *)note_table_end){
+        while((const void *)current_note < note_table_end){
+            if(!ptr_in_file(vp, file_len, current_note, sizeof(*current_note))) break;
             const void *note_end=current_note;
-            note_end += 3*sizeof(Elf64_Word);
-            note_end += roundup8(current_note->n_namesz);
-            if(current_note->n_type == nt_type){
+            note_end=(const char *)note_end+3*sizeof(Elf64_Word);
+            note_end=(const char *)note_end+roundup8(current_note->n_namesz);
+            if(note_end > note_table_end) break;
+            if(current_note->n_type==nt_type){
+                if(current_note->n_descsz < min_descsz) return 0;
+                if(!ptr_in_file(vp, file_len, note_end, min_descsz)) return 0;
                 return note_end;
-                
             }
-            note_end += roundup8(current_note->n_descsz);
-            current_note=note_end;          
+            note_end=(const char *)note_end+roundup8(current_note->n_descsz);
+            if(note_end > note_table_end) break;
+            current_note=(const Elf64_Nhdr *)note_end;
         }
     }
     return 0;
